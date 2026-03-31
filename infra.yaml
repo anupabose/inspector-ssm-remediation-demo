@@ -1,0 +1,257 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Inspector + SSM automated vulnerability remediation (no Security Hub required)
+
+Parameters:
+  SeverityFilter:
+    Type: String
+    Default: CRITICAL,HIGH
+    Description: Comma-separated Inspector severities to auto-remediate
+  TargetTagKey:
+    Type: String
+    Default: Environment
+    Description: Tag key for targeting EC2 instances
+  TargetTagValue:
+    Type: String
+    Default: Test
+    Description: Tag value for targeting EC2 instances
+
+Resources:
+
+  OverrideListBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'inspector-remediation-overrides-${AWS::AccountId}'
+      LifecycleConfiguration:
+        Rules:
+          - Id: CleanupOldLists
+            Status: Enabled
+            ExpirationInDays: 7
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  OverrideListBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OverrideListBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowSSMManagedInstances
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${OverrideListBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                aws:PrincipalOrgID: !Ref AWS::NoValue
+              ArnLike:
+                aws:PrincipalArn: !Sub 'arn:aws:iam::*:role/*'
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: inspector-ssm-remediation-lambda-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RemediationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - inspector2:ListFindings
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ssm:SendCommand
+                  - ssm:ListCommandInvocations
+                  - ssm:DescribeInstanceInformation
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub '${OverrideListBucket.Arn}/*'
+
+  RemediationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: inspector-ssm-remediation
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref OverrideListBucket
+          DEFAULT_SEVERITY: !Ref SeverityFilter
+          DEFAULT_TAG_KEY: !Ref TargetTagKey
+          DEFAULT_TAG_VALUE: !Ref TargetTagValue
+      Code:
+        ZipFile: |
+          import boto3, json, os, yaml
+          from datetime import datetime
+
+          inspector = boto3.client('inspector2')
+          ssm = boto3.client('ssm')
+          ec2 = boto3.client('ec2')
+          s3 = boto3.client('s3')
+
+          BUCKET = os.environ['S3_BUCKET']
+
+          def get_findings(instance_id=None, severity=None):
+              criteria = {
+                  'resourceType': [{'comparison': 'EQUALS', 'value': 'AWS_EC2_INSTANCE'}],
+                  'findingStatus': [{'comparison': 'EQUALS', 'value': 'ACTIVE'}]
+              }
+              if instance_id:
+                  criteria['resourceId'] = [{'comparison': 'EQUALS', 'value': instance_id}]
+              if severity and severity != 'NONE':
+                  criteria['severity'] = [{'comparison': 'EQUALS', 'value': severity}]
+
+              findings = []
+              paginator = inspector.get_paginator('list_findings')
+              for page in paginator.paginate(filterCriteria=criteria):
+                  findings.extend(page.get('findings', []))
+              return findings
+
+          def get_instances_by_tag(tag_key, tag_value):
+              resp = ec2.describe_instances(
+                  Filters=[
+                      {'Name': f'tag:{tag_key}', 'Values': [tag_value]},
+                      {'Name': 'instance-state-name', 'Values': ['running']}
+                  ]
+              )
+              return [i['InstanceId']
+                      for r in resp['Reservations']
+                      for i in r['Instances']]
+
+          def extract_packages(findings):
+              packages = set()
+              for f in findings:
+                  vuln = f.get('packageVulnerabilityDetails', {})
+                  for pkg in vuln.get('vulnerablePackages', []):
+                      if pkg.get('name'):
+                          packages.add(pkg['name'])
+              return sorted(packages)
+
+          def build_override_list(packages):
+              return yaml.dump({'patches': [{'id': p} for p in packages]}, default_flow_style=False)
+
+          def upload_override(instance_id, content):
+              key = f'override-lists/{instance_id}.yaml'
+              s3.put_object(Bucket=BUCKET, Key=key, Body=content)
+              return f's3://{BUCKET}/{key}'
+
+          def run_patch(instance_id, s3_uri, reboot='RebootIfNeeded'):
+              # Verify instance is SSM-managed
+              resp = ssm.describe_instance_information(
+                  Filters=[{'Key': 'InstanceIds', 'Values': [instance_id]}]
+              )
+              if not resp['InstanceInformationList']:
+                  return {'instance': instance_id, 'status': 'SKIPPED', 'reason': 'Not SSM-managed'}
+
+              cmd = ssm.send_command(
+                  InstanceIds=[instance_id],
+                  DocumentName='AWS-RunPatchBaseline',
+                  Parameters={
+                      'Operation': ['Install'],
+                      'InstallOverrideList': [s3_uri],
+                      'RebootOption': [reboot]
+                  }
+              )
+              return {'instance': instance_id, 'status': 'INITIATED', 'commandId': cmd['Command']['CommandId']}
+
+          def handler(event, context):
+              # Support both EventBridge (Inspector finding event) and direct invocation
+              severity = event.get('severity', os.environ['DEFAULT_SEVERITY'])
+              tag_key = event.get('tag_key', os.environ['DEFAULT_TAG_KEY'])
+              tag_value = event.get('tag_value', os.environ['DEFAULT_TAG_VALUE'])
+              reboot = event.get('reboot', 'RebootIfNeeded')
+
+              # If triggered by EventBridge Inspector finding event
+              if event.get('detail-type') == 'Inspector2 Finding':
+                  detail = event['detail']
+                  instance_id = detail['resources'][0]['id'].split('/')[-1]
+                  instances = [instance_id]
+              else:
+                  instances = get_instances_by_tag(tag_key, tag_value)
+
+              results = []
+              for iid in instances:
+                  severities = [s.strip() for s in severity.split(',')]
+                  all_findings = []
+                  for sev in severities:
+                      all_findings.extend(get_findings(iid, sev))
+
+                  packages = extract_packages(all_findings)
+                  if not packages:
+                      results.append({'instance': iid, 'status': 'SKIPPED', 'reason': 'No vulnerable packages'})
+                      continue
+
+                  override_content = build_override_list(packages)
+                  s3_uri = upload_override(iid, override_content)
+                  result = run_patch(iid, s3_uri, reboot)
+                  result['packages'] = packages
+                  result['findingCount'] = len(all_findings)
+                  results.append(result)
+
+              print(json.dumps({'timestamp': datetime.utcnow().isoformat(), 'results': results}, indent=2))
+              return results
+
+  # EventBridge rule: auto-trigger on new Inspector findings
+  InspectorFindingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: inspector-finding-to-ssm-remediation
+      Description: Triggers remediation Lambda when Inspector finds CRITICAL/HIGH vulnerabilities
+      State: DISABLED  # Enable when ready for auto-remediation
+      EventPattern:
+        source:
+          - aws.inspector2
+        detail-type:
+          - Inspector2 Finding
+        detail:
+          severity:
+            - CRITICAL
+            - HIGH
+          status:
+            - ACTIVE
+      Targets:
+        - Arn: !GetAtt RemediationFunction.Arn
+          Id: RemediationLambda
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt InspectorFindingRule.Arn
+
+Outputs:
+  OverrideListBucket:
+    Value: !Ref OverrideListBucket
+  LambdaFunction:
+    Value: !Ref RemediationFunction
+  EventBridgeRule:
+    Value: !Ref InspectorFindingRule
+    Description: EventBridge rule (DISABLED by default — enable when ready for auto-remediation)
